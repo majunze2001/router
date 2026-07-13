@@ -51,6 +51,12 @@ pub(crate) fn extract_hash_key(
     }
 }
 
+/// Returns true when key extraction fell back to request content because no
+/// stable session or user identifier was present.
+pub(crate) fn is_keyless_fallback(key: &str) -> bool {
+    key.starts_with("request:") || key.starts_with("request_hash:")
+}
+
 /// Extract hash key from HTTP headers
 pub(crate) fn extract_hash_key_from_headers(headers: &RequestHeaders) -> Option<String> {
     for header_name in SESSION_HEADER_NAMES {
@@ -232,6 +238,15 @@ pub(crate) fn extract_field_value(text: &str, field_name: &str) -> Option<String
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn test_is_keyless_fallback() {
+        assert!(is_keyless_fallback("request:null"));
+        assert!(is_keyless_fallback("request_hash:0123456789abcdef"));
+        assert!(!is_keyless_fallback("header:x-session-id:abc"));
+        assert!(!is_keyless_fallback("session:abc"));
+        assert!(!is_keyless_fallback("user:bob"));
+    }
 
     // === extract_field_value tests ===
 

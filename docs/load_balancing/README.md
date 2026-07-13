@@ -11,6 +11,7 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 | `consistent_hash` | Multi-turn conversations, KV cache reuse | Yes | No |
 | `power_of_two` | Load-sensitive workloads | No | Yes |
 | `cache_aware` | Prefix caching optimization | Yes (cache-based) | Yes |
+| `sticky_least_request` | Multi-turn sessions with uneven request backlog | Yes | Yes |
 
 ---
 
@@ -113,6 +114,27 @@ curl -X POST http://router:8000/v1/chat/completions \
 - **Unhealthy fallback**: If the target worker is unhealthy, falls back to the first healthy worker
 - **Virtual nodes**: Uses 160 virtual nodes per worker for even distribution
 - **DP-aware routing**: Supports data-parallel worker URLs (e.g., `http://worker:8000@0`)
+
+---
+
+## Sticky Least Request
+
+The `sticky_least_request` policy pins each identified session to a worker for
+KV-cache reuse. A new session is assigned to the healthy worker with the fewest
+outstanding requests; equal loads are spread round-robin. Existing sessions do
+not move merely because another worker becomes less busy. They are reassigned
+only when their worker is unavailable.
+
+```bash
+vllm-router --policy sticky_least_request \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+Session keys use the same header and request-body priority as
+`consistent_hash`. Requests without a stable session or user key are handled
+round-robin and are not added to the affinity map. Each request counts as one
+unit until its response or stream completes; request size and token count do
+not affect the load signal.
 
 ---
 

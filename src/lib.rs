@@ -26,6 +26,7 @@ pub enum PolicyType {
     CacheAware,
     PowerOfTwo,
     ConsistentHash,
+    StickyLeastRequest,
 }
 
 #[pyclass]
@@ -124,6 +125,7 @@ impl Router {
                 PolicyType::ConsistentHash => ConfigPolicyConfig::ConsistentHash {
                     virtual_nodes: 160, // Default value
                 },
+                PolicyType::StickyLeastRequest => ConfigPolicyConfig::StickyLeastRequest,
             }
         };
 

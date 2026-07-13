@@ -26,10 +26,36 @@ use axum::{
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, info, warn};
+
+/// Releases one dispatch attempt's in-flight request count exactly once.
+struct LoadTracking {
+    registry: Arc<WorkerRegistry>,
+    worker_url: String,
+    settled: AtomicBool,
+}
+
+impl LoadTracking {
+    fn settle(&self) {
+        if self.settled.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
+        if let Some(worker) = self.registry.get_by_url(&self.worker_url) {
+            worker.decrement_load();
+            RouterMetrics::set_running_requests(&self.worker_url, worker.load());
+        }
+    }
+}
+
+impl Drop for LoadTracking {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -564,24 +590,21 @@ impl Router {
                     }
                 };
 
-                // Optional load tracking for cache-aware policy
-                // Get the policy for this model to check if it's cache-aware
+                // Maintain an in-flight request count only for policies that
+                // use it as a routing signal.
                 let policy = match model_id {
                     Some(model) => self.policy_registry.get_policy_or_default(model),
                     None => self.policy_registry.get_default_policy(),
                 };
 
-                let load_incremented = if policy.name() == "cache_aware" {
+                let tracking = if policy.needs_load_tracking() {
                     worker.increment_load();
                     RouterMetrics::set_running_requests(worker.url(), worker.load());
-                    true
-                } else {
-                    false
-                };
-
-                // Keep a clone for potential cleanup on retry
-                let worker_for_cleanup = if load_incremented {
-                    Some(worker.clone())
+                    Some(Arc::new(LoadTracking {
+                        registry: Arc::clone(&self.worker_registry),
+                        worker_url: worker.url().to_string(),
+                        settled: AtomicBool::new(false),
+                    }))
                 } else {
                     None
                 };
@@ -593,7 +616,7 @@ impl Router {
                         route,
                         worker.url(),
                         is_stream,
-                        load_incremented,
+                        tracking.clone(),
                     )
                     .await;
 
@@ -602,15 +625,10 @@ impl Router {
                 let status = response.status();
                 worker.record_outcome(status.is_success() || status.is_client_error());
 
-                // For retryable failures, we need to decrement load since send_typed_request
-                // won't have done it (it only decrements on success or non-retryable failures)
-                if is_retryable_status(response.status()) && load_incremented {
-                    if let Some(cleanup_worker) = worker_for_cleanup {
-                        cleanup_worker.decrement_load();
-                        RouterMetrics::set_running_requests(
-                            cleanup_worker.url(),
-                            cleanup_worker.load(),
-                        );
+                // Settle this attempt before retry selection observes the load.
+                if is_retryable_status(response.status()) {
+                    if let Some(tracking) = &tracking {
+                        tracking.settle();
                     }
                 }
 
@@ -771,7 +789,7 @@ impl Router {
         route: &str,
         worker_url: &str,
         is_stream: bool,
-        load_incremented: bool, // Whether load was incremented for this request
+        tracking: Option<Arc<LoadTracking>>,
     ) -> Response {
         let (mut request_builder, extracted_dp_rank, request_url) =
             if self.intra_node_data_parallel_size > 1 {
@@ -856,12 +874,8 @@ impl Router {
                     worker_url, route, e
                 );
 
-                // Decrement load on error if it was incremented
-                if load_incremented {
-                    if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                        worker.decrement_load();
-                        RouterMetrics::set_running_requests(worker_url, worker.load());
-                    }
+                if let Some(tracking) = &tracking {
+                    tracking.settle();
                 }
 
                 return (
@@ -887,12 +901,8 @@ impl Router {
                     response
                 }
                 Err(e) => {
-                    // IMPORTANT: Decrement load on error before returning
-                    if load_incremented {
-                        if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                            worker.decrement_load();
-                            RouterMetrics::set_running_requests(worker_url, worker.load());
-                        }
+                    if let Some(tracking) = &tracking {
+                        tracking.settle();
                     }
 
                     let error_msg = format!("Failed to get response body: {}", e);
@@ -900,20 +910,12 @@ impl Router {
                 }
             };
 
-            // Decrement load counter for non-streaming requests if it was incremented
-            if load_incremented {
-                if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                    worker.decrement_load();
-                    RouterMetrics::set_running_requests(worker_url, worker.load());
-                }
+            if let Some(tracking) = &tracking {
+                tracking.settle();
             }
 
             response
-        } else if load_incremented {
-            // For streaming with load tracking, we need to manually decrement when done
-            let registry = Arc::clone(&self.worker_registry);
-            let worker_url = worker_url.to_string();
-
+        } else if let Some(tracking) = tracking.clone() {
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             // Ensure we set the correct content-type for SSE
@@ -922,10 +924,9 @@ impl Router {
             let stream = res.bytes_stream();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-            // Spawn task to forward stream and detect completion
+            // Keep tracking alive until the stream completes or is abandoned.
             tokio::spawn(async move {
                 let mut stream = stream;
-                let mut decremented = false;
                 while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(bytes) => {
@@ -935,11 +936,7 @@ impl Router {
                                 .windows(12)
                                 .any(|window| window == b"data: [DONE]")
                             {
-                                if let Some(worker) = registry.get_by_url(&worker_url) {
-                                    worker.decrement_load();
-                                    RouterMetrics::set_running_requests(&worker_url, worker.load());
-                                    decremented = true;
-                                }
+                                tracking.settle();
                             }
                             if tx.send(Ok(bytes)).is_err() {
                                 break;
@@ -951,12 +948,7 @@ impl Router {
                         }
                     }
                 }
-                if !decremented {
-                    if let Some(worker) = registry.get_by_url(&worker_url) {
-                        worker.decrement_load();
-                        RouterMetrics::set_running_requests(&worker_url, worker.load());
-                    }
-                }
+                tracking.settle();
             });
 
             let stream = UnboundedReceiverStream::new(rx);

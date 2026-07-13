@@ -3,6 +3,7 @@
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, LoadBalancingPolicy,
     PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy,
+    StickyLeastRequestPolicy,
 };
 use crate::config::PolicyConfig;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ impl PolicyFactory {
                 Arc::new(ConsistentHashPolicy::new())
             }
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
+            PolicyConfig::StickyLeastRequest => Arc::new(StickyLeastRequestPolicy::new()),
         }
     }
 
@@ -51,6 +53,9 @@ impl PolicyFactory {
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "consistent_hash" | "consistenthash" => Some(Arc::new(ConsistentHashPolicy::new())),
             "rendezvous_hash" | "rendezvoushash" => Some(Arc::new(RendezvousHashPolicy::new())),
+            "sticky_least_request" | "stickyleastrequest" => {
+                Some(Arc::new(StickyLeastRequestPolicy::new()))
+            }
             _ => None,
         }
     }
@@ -94,6 +99,9 @@ mod tests {
         // Test RendezvousHash
         let policy = PolicyFactory::create_from_config(&PolicyConfig::RendezvousHash);
         assert_eq!(policy.name(), "rendezvous_hash");
+
+        let policy = PolicyFactory::create_from_config(&PolicyConfig::StickyLeastRequest);
+        assert_eq!(policy.name(), "sticky_least_request");
     }
 
     #[test]
@@ -110,6 +118,8 @@ mod tests {
         assert!(PolicyFactory::create_by_name("ConsistentHash").is_some());
         assert!(PolicyFactory::create_by_name("rendezvous_hash").is_some());
         assert!(PolicyFactory::create_by_name("RendezvousHash").is_some());
+        assert!(PolicyFactory::create_by_name("sticky_least_request").is_some());
+        assert!(PolicyFactory::create_by_name("StickyLeastRequest").is_some());
         assert!(PolicyFactory::create_by_name("unknown").is_none());
     }
 }
